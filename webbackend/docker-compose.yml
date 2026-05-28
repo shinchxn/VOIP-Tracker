@@ -1,0 +1,276 @@
+###############################################################################
+# docker-compose.yml
+# VoIP Threat Intelligence Platform — Self-Hosted Stack
+#
+# All services run on a single Docker bridge network (voip-intel-network).
+# No external API keys. Everything is called by service name.
+#
+# Services:
+#   crowdsec     → http://crowdsec:8080
+#   spiderfoot   → http://spiderfoot:5001
+#   misp         → http://misp:80
+#   shodan       → http://shodan:5000  (Natlas)
+#   supabase-db  → postgres://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/voip_threat_intel
+###############################################################################
+
+services:
+  # ═══════════════════════════════════════════════════════════════════════════
+  # CrowdSec — Threat Detection Engine
+  # Built from cloned source using its Docker build context
+  # ═══════════════════════════════════════════════════════════════════════════
+  crowdsec:
+    build:
+      context: ./crowdsec
+      dockerfile: build/docker/Dockerfile
+    container_name: crowdsec
+    restart: unless-stopped
+    environment:
+      - COLLECTIONS=crowdsecurity/linux crowdsecurity/http-cve crowdsecurity/sshd
+      - BOUNCER_KEY_voip_backend=${CROWDSEC_BOUNCER_KEY:-}
+      - TZ=UTC
+    ports:
+      - "8080:8080"
+    volumes:
+      - crowdsec-config:/etc/crowdsec
+      - crowdsec-data:/var/lib/crowdsec/data
+    healthcheck:
+      test: ["CMD", "cscli", "version"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - voip-intel-network
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # SpiderFoot — OSINT Automation
+  # Built from cloned source using repo Dockerfile (alpine multi-stage)
+  # ═══════════════════════════════════════════════════════════════════════════
+  spiderfoot:
+    build:
+      context: ./spiderfoot
+      dockerfile: Dockerfile
+    container_name: spiderfoot
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+    volumes:
+      - spiderfoot-data:/var/lib/spiderfoot
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:5001/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - voip-intel-network
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # MISP — Malware Information Sharing Platform
+  # Uses the misp-docker images (core + modules + db + redis)
+  # ═══════════════════════════════════════════════════════════════════════════
+  misp-redis:
+    image: valkey/valkey:7.2
+    container_name: misp-redis
+    restart: always
+    command: >
+      sh -c 'exec valkey-server --requirepass "$${REDIS_PASSWORD:-redispassword}"'
+    environment:
+      - REDIS_PASSWORD=${MISP_REDIS_PASSWORD:-redispassword}
+      - TZ=UTC
+    healthcheck:
+      test: >
+        sh -c 'valkey-cli -a "$${REDIS_PASSWORD:-redispassword}" ping | grep -q PONG || exit 1'
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    volumes:
+      - misp-redis-data:/data
+    networks:
+      - voip-intel-network
+
+  misp-db:
+    image: mariadb:10.11
+    container_name: misp-db
+    restart: always
+    environment:
+      - MYSQL_USER=misp
+      - MYSQL_PASSWORD=${MISP_MYSQL_PASSWORD:-example}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-changeme}
+      - MYSQL_DATABASE=misp
+      - TZ=UTC
+    volumes:
+      - misp-mysql-data:/var/lib/mysql
+    cap_add:
+      - SYS_NICE
+    healthcheck:
+      test: mysqladmin --user=misp --password=$${MYSQL_PASSWORD:-example} status
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    networks:
+      - voip-intel-network
+
+  misp-modules:
+    image: ghcr.io/misp/misp-docker/misp-modules:latest
+    container_name: misp-modules
+    restart: always
+    healthcheck:
+      test: ["/bin/bash", "-c", "</dev/tcp/localhost/6666"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    environment:
+      - TZ=UTC
+    networks:
+      - voip-intel-network
+
+  misp:
+    image: ghcr.io/misp/misp-docker/misp-core:latest
+    container_name: misp
+    restart: always
+    depends_on:
+      misp-redis:
+        condition: service_healthy
+      misp-db:
+        condition: service_healthy
+      misp-modules:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - BASE_URL=http://misp
+      - ADMIN_EMAIL=${MISP_ADMIN_EMAIL:-admin@voip-intel.local}
+      - ADMIN_PASSWORD=${MISP_ADMIN_PASSWORD:-changeme}
+      - ADMIN_KEY=${MISP_ADMIN_KEY:-}
+      - ADMIN_ORG=VoIP-TIP
+      - MYSQL_HOST=misp-db
+      - MYSQL_PORT=3306
+      - MYSQL_USER=misp
+      - MYSQL_PASSWORD=${MISP_MYSQL_PASSWORD:-example}
+      - MYSQL_DATABASE=misp
+      - REDIS_HOST=misp-redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${MISP_REDIS_PASSWORD:-redispassword}
+      - DISABLE_SSL_REDIRECT=true
+      - GPG_PASSPHRASE=${MISP_GPG_PASSPHRASE:-voiptippassphrase}
+      - TZ=UTC
+    cap_add:
+      - AUDIT_WRITE
+    volumes:
+      - misp-configs:/var/www/MISP/app/Config
+      - misp-logs:/var/www/MISP/app/tmp/logs
+      - misp-files:/var/www/MISP/app/files
+      - misp-ssl:/etc/nginx/certs
+      - misp-gnupg:/var/www/MISP/.gnupg
+    healthcheck:
+      test: ["CMD-SHELL", "curl -ks http://localhost/users/heartbeat > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - voip-intel-network
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Natlas (Shodan alternative) — Network Scanning Platform
+  # Uses the natlas docker-compose setup
+  # ═══════════════════════════════════════════════════════════════════════════
+  shodan-elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.10
+    container_name: shodan-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - xpack.security.enabled=false
+    volumes:
+      - shodan-elastic-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - voip-intel-network
+
+  shodan:
+    build:
+      context: ./shodan/natlas-server
+      dockerfile: Dockerfile
+    container_name: shodan
+    restart: unless-stopped
+    depends_on:
+      shodan-elasticsearch:
+        condition: service_healthy
+    environment:
+      - ELASTICSEARCH_URL=http://shodan-elasticsearch:9200
+      - SECRET_KEY=${NATLAS_SECRET_KEY:-voip-tip-natlas-secret-key-changeme}
+      - SERVER_NAME=shodan
+    ports:
+      - "5000:5000"
+    volumes:
+      - shodan-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:5000/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - voip-intel-network
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Supabase Postgres — Application Database
+  # ═══════════════════════════════════════════════════════════════════════════
+  supabase-db:
+    image: supabase/postgres:15.1.1.78
+    container_name: supabase-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=voip_threat_intel
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changeme}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d voip_threat_intel"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    networks:
+      - voip-intel-network
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Networks
+# ═════════════════════════════════════════════════════════════════════════════
+networks:
+  voip-intel-network:
+    driver: bridge
+    name: voip-intel-network
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Volumes
+# ═════════════════════════════════════════════════════════════════════════════
+volumes:
+  crowdsec-config:
+  crowdsec-data:
+  spiderfoot-data:
+  misp-redis-data:
+  misp-mysql-data:
+  misp-configs:
+  misp-logs:
+  misp-files:
+  misp-ssl:
+  misp-gnupg:
+  shodan-elastic-data:
+  shodan-data:
+  postgres-data:
